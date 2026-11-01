@@ -112,7 +112,7 @@ public class MainActivity extends Activity implements MockGpsService.SimulationL
         buildTerminalConsoleLayout();
 
         appendLog("========================================================");
-        appendLog(" SMOOTH RUNNER CLI — GPS + CHIP IMU SYNC v1.6.5 (REAL MAP NOISE)");
+        appendLog(" SMOOTH RUNNER CLI — GPS + CHIP IMU SYNC v1.6.6 (FINE RIPPLE)");
         appendLog("========================================================");
         appendLog(String.format(Locale.US, "[INIT] Phòng mặc định: %.6f, %.6f (KTX Khu A - ĐHQG)", roomLat, roomLng));
         if (isLSPosedModuleActive()) {
