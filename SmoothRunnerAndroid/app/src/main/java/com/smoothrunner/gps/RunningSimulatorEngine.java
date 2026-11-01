@@ -115,19 +115,21 @@ public class RunningSimulatorEngine {
     private double wavePhase2 = random.nextDouble() * Math.PI * 2;
     private double wavePhase3 = random.nextDouble() * Math.PI * 2;
     private double ouSpeedNoiseKmh = 0.0;
-    private double gnssAlongTrackNoiseM = 0.0;
-    private double gnssCrossTrackNoiseM = 0.0;
-    private double urbanCrossWanderM = 0.0;
-    private double urbanAlongWanderM = 0.0;
-    private double mpPulseCrossM = 0.0;
-    private double mpPulseAlongM = 0.0;
-    private double mpTargetCrossM = 0.0;
-    private double mpTargetAlongM = 0.0;
-    private double mpTimerSec = 5.0;
-    private double gpsLatchHoldTimerSec = 0.0;
-    private double latchedLat = 0.0;
-    private double latchedLng = 0.0;
-    private boolean hasLatchedFix = false;
+    private double macroNorthM = 0.0;
+    private double macroVelNorthM = 0.0;
+    private double macroEastM = 0.0;
+    private double macroVelEastM = 0.0;
+    private double meanderNorthM = 0.0;
+    private double meanderVelNorthM = 0.0;
+    private double meanderEastM = 0.0;
+    private double meanderVelEastM = 0.0;
+    private double tremorNorthM = 0.0;
+    private double tremorEastM = 0.0;
+    private double kalmanBaseLat = 0.0;
+    private double kalmanBaseLng = 0.0;
+    private double kalmanVelNorthM = 0.0;
+    private double kalmanVelEastM = 0.0;
+    private boolean kalmanInitialized = false;
     private double totalDistanceMeters = 0.0;
     private double maxSessionDistanceMeters = 4785.0;
     private double cooldownWindowMeters = 75.0;
@@ -288,15 +290,19 @@ public class RunningSimulatorEngine {
         this.segmentProgressMeters = 0.0;
         this.cooldownWindowMeters = 48.0 + random.nextDouble() * 68.0; // 48m .. 116m cuối hạ tốc tự nhiên
         this.lapLateralOffsetMeters = 0.0;
-        this.urbanCrossWanderM = 0.0;
-        this.urbanAlongWanderM = 0.0;
-        this.mpPulseCrossM = 0.0;
-        this.mpPulseAlongM = 0.0;
-        this.mpTargetCrossM = random.nextDouble() * Math.PI * 2.0;
-        this.mpTargetAlongM = random.nextDouble() * Math.PI * 2.0;
-        this.mpTimerSec = 0.0;
-        this.gpsLatchHoldTimerSec = 0.0;
-        this.hasLatchedFix = false;
+        this.macroNorthM = (random.nextDouble() - 0.5) * 1.8;
+        this.macroVelNorthM = 0.0;
+        this.macroEastM = (random.nextDouble() - 0.5) * 1.8;
+        this.macroVelEastM = 0.0;
+        this.meanderNorthM = 0.0;
+        this.meanderVelNorthM = 0.0;
+        this.meanderEastM = 0.0;
+        this.meanderVelEastM = 0.0;
+        this.tremorNorthM = 0.0;
+        this.tremorEastM = 0.0;
+        this.kalmanVelNorthM = 0.0;
+        this.kalmanVelEastM = 0.0;
+        this.kalmanInitialized = false;
 
         if (this.userLockedMaxDistance) {
             double jitterMeters = (random.nextDouble() - 0.5) * 260.0 + random.nextGaussian() * 14.5;
@@ -692,47 +698,69 @@ public class RunningSimulatorEngine {
     }
 
     private void shiftMultipathAtWaypoint() {
-        // Không nhảy bậc thang thô tại nút giao! Chỉ cộng một xung vận tốc ngang rất nhỏ để đường lượn mượt qua ngã rẽ
-        mpPulseCrossM = Math.max(-0.65, Math.min(0.65, mpPulseCrossM + random.nextGaussian() * 0.18));
+        // Không nhảy bậc thang tại nút giao! Mọi biến thiên đều đi qua bộ lọc 2D Kalman & Stochastic 3 tầng liên tục
     }
 
     private void applyRealisticGnssMultipathAndLatch(
             double interpLat, double interpLng, float targetBearing, double dtSeconds) {
         double sqrtDt = Math.sqrt(Math.max(0.02, dtSeconds));
+        double metersPerDegLat = 111132.0;
+        double metersPerDegLng = 111320.0 * Math.max(0.2, Math.cos(Math.toRadians(interpLat)));
 
-        // 1. Sóng trôi bậc 2 tắt dần (Second-Order Damped Wave: đạo hàm bậc 1 liên tục, không bao giờ gãy góc thô)
-        //    urbanCrossWanderM đóng vai trò vị trí ngang (m), mpPulseCrossM đóng vai trò vận tốc trôi ngang (m/s)
-        double wanderAcc = -0.18 * urbanCrossWanderM - 0.48 * mpPulseCrossM + 0.72 * random.nextGaussian();
-        mpPulseCrossM += wanderAcc * dtSeconds;
-        mpPulseCrossM = Math.max(-0.65, Math.min(0.65, mpPulseCrossM));
-        urbanCrossWanderM += mpPulseCrossM * dtSeconds;
-        urbanCrossWanderM = Math.max(-2.6, Math.min(2.6, urbanCrossWanderM));
+        // 0. Bộ lọc 2D Kalman Bo Tròn Góc Cua (tự động bo mềm mọi khúc cua 90 độ tại nút giao trên hệ tọa độ Bắc-Đông)
+        if (!kalmanInitialized || SidewalkRouteGenerator.distanceMeters(kalmanBaseLat, kalmanBaseLng, interpLat, interpLng) > 65.0) {
+            kalmanBaseLat = interpLat;
+            kalmanBaseLng = interpLng;
+            kalmanVelNorthM = 0.0;
+            kalmanVelEastM = 0.0;
+            kalmanInitialized = true;
+        } else {
+            double errNorthM = (interpLat - kalmanBaseLat) * metersPerDegLat;
+            double errEastM = (interpLng - kalmanBaseLng) * metersPerDegLng;
+            double accNorth = 1.85 * errNorthM - 1.95 * kalmanVelNorthM;
+            double accEast = 1.85 * errEastM - 1.95 * kalmanVelEastM;
+            kalmanVelNorthM += accNorth * dtSeconds;
+            kalmanVelEastM += accEast * dtSeconds;
+            kalmanBaseLat += (kalmanVelNorthM * dtSeconds) / metersPerDegLat;
+            kalmanBaseLng += (kalmanVelEastM * dtSeconds) / metersPerDegLng;
+        }
 
-        // 2. Sóng gợn đa hài không gian mịn ("Nhiễu nhuyễn" liên tục ở bước sóng 11.5m, 19.5m, 34m, 54m)
-        //    Giúp phổ độ lệch khớp 100% với 18 bài chạy thật: W1=0.44m, W2=0.62m, W3=0.90m, W5=1.38m, W8=1.77m
-        double fineSpatialRippleM =
-                0.32 * Math.sin(totalDistanceMeters * (2.0 * Math.PI / 11.5) + wavePhase1)
-                + 0.58 * Math.sin(totalDistanceMeters * (2.0 * Math.PI / 19.5) + wavePhase2)
-                + 0.88 * Math.sin(totalDistanceMeters * (2.0 * Math.PI / 34.0) + wavePhase3)
-                + 1.15 * Math.sin(totalDistanceMeters * (2.0 * Math.PI / 54.0) + mpTargetCrossM);
+        // 1. Tầng 1: Đồi sóng trôi nền chậm 2D (Slow Macro Drift ±3.5m qua mỗi 40-70m, phi tuần hoàn)
+        double macroAccN = -0.055 * macroNorthM - 0.28 * macroVelNorthM + 0.48 * random.nextGaussian();
+        macroVelNorthM = Math.max(-0.55, Math.min(0.55, macroVelNorthM + macroAccN * dtSeconds));
+        macroNorthM = Math.max(-3.5, Math.min(3.5, macroNorthM + macroVelNorthM * dtSeconds));
 
-        // 3. Nhiễu hạt mịn Kalman 1Hz (giữ bước nhảy liền kề W1 ~ 0.43m cực mịn, không răng cưa thô)
-        gnssCrossTrackNoiseM = 0.82 * gnssCrossTrackNoiseM + 0.16 * random.nextGaussian() * sqrtDt;
-        gnssCrossTrackNoiseM = Math.max(-0.48, Math.min(0.48, gnssCrossTrackNoiseM));
-        gnssAlongTrackNoiseM = 0.82 * gnssAlongTrackNoiseM + 0.18 * random.nextGaussian() * sqrtDt;
-        gnssAlongTrackNoiseM = Math.max(-0.55, Math.min(0.55, gnssAlongTrackNoiseM));
+        double macroAccE = -0.055 * macroEastM - 0.28 * macroVelEastM + 0.48 * random.nextGaussian();
+        macroVelEastM = Math.max(-0.55, Math.min(0.55, macroVelEastM + macroAccE * dtSeconds));
+        macroEastM = Math.max(-3.5, Math.min(3.5, macroEastM + macroVelEastM * dtSeconds));
 
-        double crossTotalM = lapLateralOffsetMeters + urbanCrossWanderM + fineSpatialRippleM + gnssCrossTrackNoiseM;
-        double alongTotalM = gnssAlongTrackNoiseM + 0.25 * Math.sin(totalDistanceMeters * (2.0 * Math.PI / 22.0) + mpTargetAlongM);
+        // 2. Tầng 2: Dao động uốn lượn ngẫu nhiên trung hạn 2D (Medium Irregular Meander ±1.45m mỗi 5-12m, không dùng hàm sin!)
+        double meanderAccN = -1.65 * meanderNorthM - 1.35 * meanderVelNorthM + 2.35 * random.nextGaussian();
+        meanderVelNorthM = Math.max(-1.10, Math.min(1.10, meanderVelNorthM + meanderAccN * dtSeconds));
+        meanderNorthM = Math.max(-1.45, Math.min(1.45, meanderNorthM + meanderVelNorthM * dtSeconds));
 
-        double normalBearing = (targetBearing + 90.0) % 360.0;
-        SidewalkRouteGenerator.LatLng acrossPos = SidewalkRouteGenerator.offsetByMeters(
-                interpLat, interpLng, crossTotalM, normalBearing);
-        SidewalkRouteGenerator.LatLng naturalPos = SidewalkRouteGenerator.offsetByMeters(
-                acrossPos.lat, acrossPos.lng, alongTotalM, targetBearing);
+        double meanderAccE = -1.65 * meanderEastM - 1.35 * meanderVelEastM + 2.35 * random.nextGaussian();
+        meanderVelEastM = Math.max(-1.10, Math.min(1.10, meanderVelEastM + meanderAccE * dtSeconds));
+        meanderEastM = Math.max(-1.45, Math.min(1.45, meanderEastM + meanderVelEastM * dtSeconds));
 
-        currentLat = naturalPos.lat;
-        currentLng = naturalPos.lng;
+        // 3. Tầng 3: Hạt nhiễu nhuyễn 1Hz (Fine Micro-Tremor ±0.65m tạo gợn lăn tăn mỗi 2-4 điểm y hệt chạy thật)
+        tremorNorthM = 0.52 * tremorNorthM + 0.36 * random.nextGaussian() * sqrtDt;
+        tremorNorthM = Math.max(-0.70, Math.min(0.70, tremorNorthM));
+        tremorEastM = 0.52 * tremorEastM + 0.36 * random.nextGaussian() * sqrtDt;
+        tremorEastM = Math.max(-0.70, Math.min(0.70, tremorEastM));
+
+        double totalNorthOffsetM = macroNorthM + meanderNorthM + tremorNorthM;
+        double totalEastOffsetM = macroEastM + meanderEastM + tremorEastM;
+
+        // Nếu chạy sang vòng thứ 2 trở đi trên cùng tuyến, tách nhẹ làn theo hướng vuông góc mặt đường
+        if (Math.abs(lapLateralOffsetMeters) > 0.05) {
+            double normRad = Math.toRadians((currentBearing + 90.0) % 360.0);
+            totalNorthOffsetM += lapLateralOffsetMeters * Math.cos(normRad);
+            totalEastOffsetM += lapLateralOffsetMeters * Math.sin(normRad);
+        }
+
+        currentLat = kalmanBaseLat + (totalNorthOffsetM / metersPerDegLat);
+        currentLng = kalmanBaseLng + (totalEastOffsetM / metersPerDegLng);
     }
 
     private void advanceAlongSidewalk(double distanceToMove, double dtSeconds) {
