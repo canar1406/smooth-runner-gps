@@ -65,9 +65,7 @@ public class XposedHook implements IXposedHookLoadPackage {
         int delta = engineSteps - lastEngineRawSteps;
         if (delta > 0) {
             lastEngineRawSteps = engineSteps;
-            if (syntheticSteps < lastDispatchedStepInt + delta) {
-                syntheticSteps = lastDispatchedStepInt + delta;
-            }
+            syntheticSteps += delta;
         }
     }
 
@@ -90,6 +88,24 @@ public class XposedHook implements IXposedHookLoadPackage {
         StepListenerEntry(SensorEventListener listener, Sensor sensor) {
             this.listener = listener;
             this.sensor = sensor;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof StepListenerEntry)) return false;
+            StepListenerEntry other = (StepListenerEntry) o;
+            return listener == other.listener
+                    && (sensor == other.sensor || (sensor != null && other.sensor != null && sensor.getType() == other.sensor.getType()));
+        }
+
+        @Override
+        public int hashCode() {
+            int h = System.identityHashCode(listener);
+            if (sensor != null) {
+                h = 31 * h + sensor.getType();
+            }
+            return h;
         }
     }
 
@@ -178,9 +194,10 @@ public class XposedHook implements IXposedHookLoadPackage {
 
         float v = isSimulationActiveNow() ? currentSpeedMs : 0.0f;
         if (v >= 0.18f) {
-            double strideLen = Math.max(0.55, Math.min(1.42, 0.48 + 0.215 * v));
-            double cadenceHz = v / strideLen;
-            syntheticSteps += (v * dt) / strideLen;
+            double cadenceHz = Math.max(1.55, Math.min(2.15, 1.74 + 0.105 * v));
+            if (lastEngineRawSteps <= 0) {
+                syntheticSteps += cadenceHz * dt;
+            }
             imuPhaseRad = (imuPhaseRad + 2.0 * Math.PI * cadenceHz * dt) % (4.0 * Math.PI);
         } else {
             imuPhaseRad = (imuPhaseRad + 2.0 * Math.PI * 0.25 * dt) % (4.0 * Math.PI);
@@ -532,7 +549,12 @@ public class XposedHook implements IXposedHookLoadPackage {
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (param.args == null || param.args.length < 1) return;
                             if (param.args[0] instanceof SensorEventListener) {
-                                SensorEventListener original = (SensorEventListener) param.args[0];
+                                final SensorEventListener original = (SensorEventListener) param.args[0];
+                                for (StepListenerEntry entry : stepListeners) {
+                                    if (entry.listener == original) {
+                                        stepListeners.remove(entry);
+                                    }
+                                }
                                 SensorEventListener proxy = wrappedListeners.get(original);
                                 if (proxy != null) {
                                     param.args[0] = proxy;

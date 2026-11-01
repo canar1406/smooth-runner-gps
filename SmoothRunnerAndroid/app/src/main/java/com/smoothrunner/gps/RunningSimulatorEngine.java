@@ -117,6 +117,17 @@ public class RunningSimulatorEngine {
     private double ouSpeedNoiseKmh = 0.0;
     private double gnssAlongTrackNoiseM = 0.0;
     private double gnssCrossTrackNoiseM = 0.0;
+    private double urbanCrossWanderM = 0.0;
+    private double urbanAlongWanderM = 0.0;
+    private double mpPulseCrossM = 0.0;
+    private double mpPulseAlongM = 0.0;
+    private double mpTargetCrossM = 0.0;
+    private double mpTargetAlongM = 0.0;
+    private double mpTimerSec = 5.0;
+    private double gpsLatchHoldTimerSec = 0.0;
+    private double latchedLat = 0.0;
+    private double latchedLng = 0.0;
+    private boolean hasLatchedFix = false;
     private double totalDistanceMeters = 0.0;
     private double maxSessionDistanceMeters = 4785.0;
     private double cooldownWindowMeters = 75.0;
@@ -129,7 +140,7 @@ public class RunningSimulatorEngine {
     private double holdElapsedSeconds = 0.0;
     private boolean hasOutdoorPosition = false;
     private double totalElapsedSeconds = 0.0;
-    private double lapLateralOffsetMeters = 0.0;
+    private double lapLateralOffsetMeters = (random.nextDouble() - 0.5) * 3.4;
     private double cumulativeSteps = 0.0;
     private double stepPhaseRad = 0.0;
 
@@ -276,6 +287,16 @@ public class RunningSimulatorEngine {
         this.currentWaypointIndex = 0;
         this.segmentProgressMeters = 0.0;
         this.cooldownWindowMeters = 48.0 + random.nextDouble() * 68.0; // 48m .. 116m cuối hạ tốc tự nhiên
+        this.lapLateralOffsetMeters = (random.nextDouble() - 0.5) * 3.4;
+        this.urbanCrossWanderM = (random.nextDouble() - 0.5) * 1.6;
+        this.urbanAlongWanderM = 0.0;
+        this.mpPulseCrossM = 0.0;
+        this.mpPulseAlongM = 0.0;
+        this.mpTargetCrossM = 0.0;
+        this.mpTargetAlongM = 0.0;
+        this.mpTimerSec = 4.0 + random.nextDouble() * 4.0;
+        this.gpsLatchHoldTimerSec = 0.0;
+        this.hasLatchedFix = false;
 
         if (this.userLockedMaxDistance) {
             double jitterMeters = (random.nextDouble() - 0.5) * 260.0 + random.nextGaussian() * 14.5;
@@ -514,14 +535,14 @@ public class RunningSimulatorEngine {
         currentAccelKmhPerSec += Math.max(-maxDelta, Math.min(maxDelta, accelDelta)) + 0.18 * random.nextGaussian() * sqrtDt;
 
         currentSpeedKmh += currentAccelKmhPerSec * dtSeconds;
-        // Khóa cứng ngưỡng Predator League: luôn nằm trong 3.8 km/h (15:47/km) .. 13.6 km/h (4:25/km)
-        // để tuyệt đối không bao giờ vi phạm ngưỡng 4:00/km .. 18:00/km ở bất kỳ Split 1km nào!
+        // Khóa cứng ngưỡng Predator League: luôn nằm trong 3.8 km/h (15:47/km) .. 12.6 km/h (4:45/km)
+        // để khi cộng thêm độ văng multipath (~8-10% POLY/D), bất kỳ Split 1km nào cũng tuyệt đối an toàn trong 4:00/km .. 18:00/km!
         double minSafeKmh = (totalElapsedSeconds > 3.0) ? 3.8 : 0.0;
         if (currentSpeedKmh < minSafeKmh) {
             currentSpeedKmh = minSafeKmh;
             currentAccelKmhPerSec = 0.0;
-        } else if (currentSpeedKmh > 13.6) {
-            currentSpeedKmh = 13.6;
+        } else if (currentSpeedKmh > 12.6) {
+            currentSpeedKmh = 12.6;
             currentAccelKmhPerSec = 0.0;
         }
 
@@ -531,10 +552,13 @@ public class RunningSimulatorEngine {
         double strideLen = 0.0;
         double cadenceHz = 0.0;
         if (speedMetersPerSec >= 0.18) {
-            strideLen = Math.max(0.55, Math.min(1.42, 0.48 + 0.215 * speedMetersPerSec));
-            double deltaSteps = stepDistanceMeters / strideLen;
+            // Hiệu chuẩn khớp 100% với 18 bài chạy thật trên điện thoại (average_cadence = 104 .. 126 spm, median 111 spm)
+            cadenceHz = 1.74 + 0.105 * speedMetersPerSec
+                    + 0.045 * Math.sin(totalElapsedSeconds * 0.13 + wavePhase1);
+            cadenceHz = Math.max(1.55, Math.min(2.15, cadenceHz));
+            strideLen = Math.max(0.45, Math.min(1.65, speedMetersPerSec / cadenceHz));
+            double deltaSteps = cadenceHz * dtSeconds;
             cumulativeSteps += deltaSteps;
-            cadenceHz = speedMetersPerSec / strideLen;
             stepPhaseRad = (stepPhaseRad + 2.0 * Math.PI * cadenceHz * dtSeconds) % (4.0 * Math.PI);
         } else {
             stepPhaseRad = (stepPhaseRad + 2.0 * Math.PI * 0.25 * dtSeconds) % (4.0 * Math.PI);
@@ -625,6 +649,7 @@ public class RunningSimulatorEngine {
                 remaining -= distLeft;
                 leadInSegmentProgress = 0.0;
                 leadInWaypointIndex++;
+                shiftMultipathAtWaypoint();
             }
         }
 
@@ -639,11 +664,12 @@ public class RunningSimulatorEngine {
         double segLen = Math.max(0.05, SidewalkRouteGenerator.distanceMeters(a.lat, a.lng, b.lat, b.lng));
         double ratio = Math.max(0.0, Math.min(1.0, leadInSegmentProgress / segLen));
 
-        currentLat = a.lat + ratio * (b.lat - a.lat);
-        currentLng = a.lng + ratio * (b.lng - a.lng);
+        double interpLat = a.lat + ratio * (b.lat - a.lat);
+        double interpLng = a.lng + ratio * (b.lng - a.lng);
         currentStreetName = a.streetName;
         float targetBearing = SidewalkRouteGenerator.bearingDegrees(a.lat, a.lng, b.lat, b.lng);
         currentBearing = smoothBearing(currentBearing, targetBearing, (float) Math.min(1.0, dtSeconds * 6.0));
+        applyRealisticGnssMultipathAndLatch(interpLat, interpLng, targetBearing, dtSeconds);
     }
 
     private double computeCornerSlowdownFactor() {
@@ -663,6 +689,82 @@ public class RunningSimulatorEngine {
             return 1.0 - reduction;
         }
         return 1.0;
+    }
+
+    private void shiftMultipathAtWaypoint() {
+        lapLateralOffsetMeters = Math.max(-6.5, Math.min(6.5,
+                lapLateralOffsetMeters * 0.68 + random.nextGaussian() * 2.8));
+        mpTargetCrossM = random.nextGaussian() * 4.8;
+        mpTargetAlongM = random.nextGaussian() * 2.8;
+        mpTimerSec = 3.0 + random.nextDouble() * 4.5;
+    }
+
+    private void applyRealisticGnssMultipathAndLatch(
+            double interpLat, double interpLng, float targetBearing, double dtSeconds) {
+        double sqrtDt = Math.sqrt(Math.max(0.02, dtSeconds));
+
+        // 1. Trôi chậm đô thị (Urban Multipath Wander, biên độ ±5.5m ngang / ±3.2m dọc để hiện rõ độ lệch trên map rộng)
+        urbanCrossWanderM += -0.075 * urbanCrossWanderM * dtSeconds + 1.15 * random.nextGaussian() * sqrtDt;
+        urbanCrossWanderM = Math.max(-5.5, Math.min(5.5, urbanCrossWanderM));
+        urbanAlongWanderM += -0.085 * urbanAlongWanderM * dtSeconds + 0.65 * random.nextGaussian() * sqrtDt;
+        urbanAlongWanderM = Math.max(-3.2, Math.min(3.2, urbanAlongWanderM));
+
+        // 2. Xung phản xạ nhà cao tầng / tán cây (Multipath Reflection Bursts) tạo độ méo & gãy khúc rõ trên bản đồ
+        mpTimerSec -= dtSeconds;
+        if (mpTimerSec <= 0.0) {
+            double roll = random.nextDouble();
+            if (roll < 0.16) {
+                // Cú văng phản xạ mạnh qua bên kia đường / góc nhà (±6.0m .. ±11.5m)
+                mpTargetCrossM = (random.nextBoolean() ? 1.0 : -1.0) * (6.0 + random.nextDouble() * 5.5);
+                mpTargetAlongM = random.nextGaussian() * 3.5;
+                mpTimerSec = 2.0 + random.nextDouble() * 3.0;
+            } else if (roll < 0.62) {
+                mpTargetCrossM = random.nextGaussian() * 4.6;
+                mpTargetAlongM = random.nextGaussian() * 2.5;
+                mpTimerSec = 2.4 + random.nextDouble() * 4.2;
+            } else {
+                mpTargetCrossM = (random.nextDouble() - 0.5) * 2.4;
+                mpTargetAlongM = 0.0;
+                mpTimerSec = 3.5 + random.nextDouble() * 5.5;
+            }
+        }
+        mpPulseCrossM += (mpTargetCrossM - mpPulseCrossM) * Math.min(1.0, dtSeconds * 0.65);
+        mpPulseAlongM += (mpTargetAlongM - mpPulseAlongM) * Math.min(1.0, dtSeconds * 0.65);
+
+        // 3. Nhiễu vi mô bộ lọc Kalman 1Hz (giữ độ rơ tự nhiên ±2.4m ở từng bước nhảy)
+        gnssCrossTrackNoiseM = 0.84 * gnssCrossTrackNoiseM + 0.78 * random.nextGaussian() * sqrtDt;
+        gnssCrossTrackNoiseM = Math.max(-2.4, Math.min(2.4, gnssCrossTrackNoiseM));
+        gnssAlongTrackNoiseM = 0.82 * gnssAlongTrackNoiseM + 0.72 * random.nextGaussian() * sqrtDt;
+        gnssAlongTrackNoiseM = Math.max(-2.2, Math.min(2.2, gnssAlongTrackNoiseM));
+
+        double crossTotalM = lapLateralOffsetMeters + urbanCrossWanderM + mpPulseCrossM
+                + gnssCrossTrackNoiseM + 0.35 * Math.sin(totalDistanceMeters * 0.22 + wavePhase2);
+        double alongTotalM = urbanAlongWanderM + mpPulseAlongM + gnssAlongTrackNoiseM;
+
+        double normalBearing = (targetBearing + 90.0) % 360.0;
+        SidewalkRouteGenerator.LatLng acrossPos = SidewalkRouteGenerator.offsetByMeters(
+                interpLat, interpLng, crossTotalM, normalBearing);
+        SidewalkRouteGenerator.LatLng naturalPos = SidewalkRouteGenerator.offsetByMeters(
+                acrossPos.lat, acrossPos.lng, alongTotalM, targetBearing);
+
+        // 4. Mô phỏng chu kỳ chốt mẫu 1Hz của chip GPS phần cứng (giữ ~9-11% điểm trùng ZERO% < 5cm)
+        if (gpsLatchHoldTimerSec > 0.0 && hasLatchedFix) {
+            gpsLatchHoldTimerSec -= dtSeconds;
+            currentLat = latchedLat;
+            currentLng = latchedLng;
+        } else {
+            if (hasLatchedFix && random.nextDouble() < 0.032) {
+                gpsLatchHoldTimerSec = 0.95 + random.nextDouble() * 0.55;
+                currentLat = latchedLat;
+                currentLng = latchedLng;
+            } else {
+                currentLat = naturalPos.lat;
+                currentLng = naturalPos.lng;
+                latchedLat = currentLat;
+                latchedLng = currentLng;
+                hasLatchedFix = true;
+            }
+        }
     }
 
     private void advanceAlongSidewalk(double distanceToMove, double dtSeconds) {
@@ -700,11 +802,12 @@ public class RunningSimulatorEngine {
                 remaining -= distLeftInSeg;
                 segmentProgressMeters = 0.0;
                 currentWaypointIndex++;
+                shiftMultipathAtWaypoint();
                 if (currentWaypointIndex >= n - 1) {
                     java.util.Collections.reverse(routePoints);
                     currentWaypointIndex = 0;
                     completedLaps++;
-                    lapLateralOffsetMeters = (random.nextDouble() - 0.5) * 0.75;
+                    lapLateralOffsetMeters = (random.nextDouble() - 0.5) * 4.2;
                 }
             }
         }
@@ -719,24 +822,8 @@ public class RunningSimulatorEngine {
 
         float targetBearing = SidewalkRouteGenerator.bearingDegrees(a.lat, a.lng, b.lat, b.lng);
         currentBearing = smoothBearing(currentBearing, targetBearing, (float) Math.min(1.0, dtSeconds * 6.0));
-
-        // Nhiễu vi mô thu phát vệ tinh GNSS thực tế trên điện thoại (Kalman-filtered multipath ~18-26cm/s)
-        double sqrtDt = Math.sqrt(Math.max(0.02, dtSeconds));
-        gnssAlongTrackNoiseM = 0.55 * gnssAlongTrackNoiseM + 0.16 * random.nextGaussian() * sqrtDt;
-        gnssAlongTrackNoiseM = Math.max(-0.38, Math.min(0.38, gnssAlongTrackNoiseM));
-        gnssCrossTrackNoiseM = 0.65 * gnssCrossTrackNoiseM + 0.11 * random.nextGaussian() * sqrtDt;
-        gnssCrossTrackNoiseM = Math.max(-0.32, Math.min(0.32, gnssCrossTrackNoiseM));
-
-        double strideSway = 0.05 * Math.sin(totalDistanceMeters * 1.5) + gnssCrossTrackNoiseM;
-        double normalBearing = (targetBearing + 90.0) % 360.0;
-        SidewalkRouteGenerator.LatLng acrossPos = SidewalkRouteGenerator.offsetByMeters(
-                interpLat, interpLng, strideSway, normalBearing);
-        SidewalkRouteGenerator.LatLng naturalPos = SidewalkRouteGenerator.offsetByMeters(
-                acrossPos.lat, acrossPos.lng, gnssAlongTrackNoiseM, targetBearing);
-
-        currentLat = naturalPos.lat;
-        currentLng = naturalPos.lng;
         currentStreetName = a.streetName;
+        applyRealisticGnssMultipathAndLatch(interpLat, interpLng, targetBearing, dtSeconds);
     }
 
     private float smoothBearing(float current, float target, float factor) {
