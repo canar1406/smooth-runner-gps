@@ -248,8 +248,9 @@ public class MockGpsService extends Service {
             simulationTask.cancel(false);
             simulationTask = null;
         }
+        RunningSimulatorEngine.SimulationSnapshot finalSnap = latestSnapshot;
         engine.resetToDormRoom(10.881915, 106.809219);
-        broadcastImuSyncState(false, null);
+        broadcastImuSyncState(false, finalSnap);
         teardownMockProviders();
         releaseWakeLock();
         stopForeground(true);
@@ -260,11 +261,13 @@ public class MockGpsService extends Service {
             Intent sync = new Intent("com.smoothrunner.gps.IMU_SYNC");
             sync.addFlags(Intent.FLAG_RECEIVER_FOREGROUND | Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             sync.putExtra("active", active);
-            if (active && snap != null) {
+            if (snap != null) {
                 sync.putExtra("lat", snap.lat);
                 sync.putExtra("lng", snap.lng);
                 sync.putExtra("bearing", snap.bearingDegrees);
                 sync.putExtra("acc", snap.accuracyMeters);
+            }
+            if (active && snap != null) {
                 sync.putExtra("speedMs", (float) (snap.currentSpeedKmh / 3.6));
                 sync.putExtra("steps", snap.totalSteps);
                 sync.putExtra("cadenceSpm", snap.cadenceSpm);

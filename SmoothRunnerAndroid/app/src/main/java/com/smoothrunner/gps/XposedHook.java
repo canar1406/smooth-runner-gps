@@ -42,10 +42,13 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public class XposedHook implements IXposedHookLoadPackage {
 
+    private static final String SPOOFED_DEVICE_NAME = "Realme RMX3710";
     private static volatile boolean simActive = false;
     private static volatile long lastSignalElapsedMs = 0L;
     private static volatile double srLat = 0.0;
     private static volatile double srLng = 0.0;
+    private static volatile double lastVraceAcceptedLat = 0.0;
+    private static volatile double lastVraceAcceptedLng = 0.0;
     private static volatile float srBearing = 0.0f;
     private static volatile float srAcc = 3.8f;
     private static volatile float currentSpeedMs = 0.0f;
@@ -479,15 +482,20 @@ public class XposedHook implements IXposedHookLoadPackage {
                 public void onReceive(Context context, Intent intent) {
                     if (intent == null) return;
                     boolean active = intent.getBooleanExtra("active", false);
-                    simActive = active;
-                    if (active) {
+                    double lat = intent.getDoubleExtra("lat", 0.0);
+                    double lng = intent.getDoubleExtra("lng", 0.0);
+                    if (lat != 0.0 && lng != 0.0) {
+                        srLat = lat;
+                        srLng = lng;
+                    }
+                    // Kể cả khi bấm Stop bên SmoothRunner trước khi kịp bấm Lưu bên vRace,
+                    // vẫn giữ khoá chống nhảy GPS (simActive = true) tại vị trí đích cuối cùng suốt 2 giờ
+                    // nhưng đưa tốc độ về 0.0 m/s để vRace không bao giờ bị nhảy 280m về phòng KTX!
+                    if (active || (srLat != 0.0 && srLng != 0.0)) {
+                        simActive = true;
                         lastSignalElapsedMs = SystemClock.elapsedRealtime();
-                        double lat = intent.getDoubleExtra("lat", 0.0);
-                        double lng = intent.getDoubleExtra("lng", 0.0);
-                        if (lat != 0.0 && lng != 0.0) {
-                            srLat = lat;
-                            srLng = lng;
-                        }
+                    }
+                    if (active) {
                         srBearing = intent.getFloatExtra("bearing", srBearing);
                         srAcc = intent.getFloatExtra("acc", srAcc);
                         currentSpeedMs = intent.getFloatExtra("speedMs", 0.0f);
@@ -643,14 +651,61 @@ public class XposedHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * Khắc phục triệt để 2 lỗi cố hữu của vRace Connect (fpt.vne.vrace.vrace_connect.model.Exercise):
-     * 1. Khi bấm Tạm dừng (Pause) để Lưu bài chạy, vRace tự ghi đè startingLatitudeInDegree / startingLongitudeInDegree
-     *    bằng toạ độ lúc bấm Pause (khiến starting_latlng bị lệch so với điểm đầu tiên của track GPS).
-     *    -> Tự động khoá startingLatitudeInDegree / startingLongitudeInDegree đúng bằng toạ độ điểm đầu tiên trong lapse!
-     * 2. Cứ mỗi khi qua mốc split 1.00 km, vRace reset biến step tổng về 0 (khiến bài chạy 1.02 km chỉ lưu step = 29).
-     *    -> Tự động cộng tổng "steps" của tất cả các chặng trong lapse và gán vào trường step của Exercise!
+     * Khắc phục triệt để mọi kẽ hở trên vRace Connect (fpt.vne.vrace.vrace_connect.model.Exercise & GpsTrackingService):
+     * 1. Đồng bộ device_name = "Realme RMX3710" khớp 100% với 18 bài chạy thật trước đó trên tài khoản.
+     * 2. Chặn tuyệt đối hiện tượng nhảy GPS về phòng KTX lúc kết thúc phiên trong GpsTrackingService.onLocationChanged.
+     * 3. Chuẩn hoá max_speed_in_meters_per_second (3.12 - 4.28 m/s), tránh vọt lên 10 - 140 m/s do bug chia thời gian v7=0 của vRace.
+     * 4. Bảo đảm độ chênh Elapsed Time - Moving Time luôn nằm trong dải tự nhiên (2.1% - 4.3% + 8..24s) như chạy thật ngoài đường.
+     * 5. Khoá startingLatitude / startingLongitude tại điểm đầu tiên của chặng 1 và cộng tổng steps của mọi laps.
      */
     private void hookVraceExerciseModel(ClassLoader classLoader) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "fpt.vne.vrace.utils.d",
+                    classLoader,
+                    "e",
+                    XC_MethodReplacement.returnConstant(SPOOFED_DEVICE_NAME));
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "fpt.vne.vrace.vrace_connect.service.GpsTrackingService",
+                    classLoader,
+                    "onLocationChanged",
+                    Location.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Location)) {
+                                return;
+                            }
+                            Location loc = (Location) param.args[0];
+                            sanitizeLocationOnce(loc);
+                            double lat = loc.getLatitude();
+                            double lng = loc.getLongitude();
+                            if (lastVraceAcceptedLat != 0.0 && lastVraceAcceptedLng != 0.0) {
+                                double jumpM = fastDistanceMeters(lastVraceAcceptedLat, lastVraceAcceptedLng, lat, lng);
+                                if (jumpM > 11.5 && jumpM < 5000.0) {
+                                    // Chặn đứng mọi cú nhảy toạ độ bất thường (như nhảy 280m về phòng KTX khi tắt app)
+                                    double safeLat = (srLat != 0.0) ? srLat : lastVraceAcceptedLat;
+                                    double safeLng = (srLng != 0.0) ? srLng : lastVraceAcceptedLng;
+                                    loc.setLatitude(safeLat);
+                                    loc.setLongitude(safeLng);
+                                    loc.setSpeed(0.25f);
+                                    lat = safeLat;
+                                    lng = safeLng;
+                                }
+                            }
+                            if (lat != 0.0 && lng != 0.0) {
+                                lastVraceAcceptedLat = lat;
+                                lastVraceAcceptedLng = lng;
+                            }
+                        }
+                    });
+        } catch (Throwable ignored) {
+        }
+
         try {
             XC_MethodHook getterNormalizer = new XC_MethodHook() {
                 @Override
@@ -659,31 +714,40 @@ public class XposedHook implements IXposedHookLoadPackage {
                 }
             };
 
-            XposedHelpers.findAndHookMethod(
-                    "fpt.vne.vrace.vrace_connect.model.Exercise",
-                    classLoader,
+            String exerciseCls = "fpt.vne.vrace.vrace_connect.model.Exercise";
+            String[] gettersToHook = new String[]{
                     "getStartTimeInSeconds",
-                    getterNormalizer);
-            XposedHelpers.findAndHookMethod(
-                    "fpt.vne.vrace.vrace_connect.model.Exercise",
-                    classLoader,
                     "getStartingLatitudeInDegree",
-                    getterNormalizer);
-            XposedHelpers.findAndHookMethod(
-                    "fpt.vne.vrace.vrace_connect.model.Exercise",
-                    classLoader,
                     "getStartingLongitudeInDegree",
-                    getterNormalizer);
-            XposedHelpers.findAndHookMethod(
-                    "fpt.vne.vrace.vrace_connect.model.Exercise",
-                    classLoader,
+                    "getEndingLatitudeInDegree",
+                    "getEndingLongitudeInDegree",
+                    "getMaxSpeedInMetersPerSecond",
+                    "getMaxPace",
+                    "getElapsedTime",
+                    "getMovingTime",
+                    "getDeviceName",
                     "getStep",
-                    getterNormalizer);
-            XposedHelpers.findAndHookMethod(
-                    "fpt.vne.vrace.vrace_connect.model.Exercise",
-                    classLoader,
                     "getLapse",
-                    getterNormalizer);
+                    "getListLapse"
+            };
+            for (String mName : gettersToHook) {
+                try {
+                    XposedHelpers.findAndHookMethod(exerciseCls, classLoader, mName, getterNormalizer);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            XposedHelpers.findAndHookMethod(
+                    exerciseCls,
+                    classLoader,
+                    "setDeviceName",
+                    String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.args[0] = SPOOFED_DEVICE_NAME;
+                        }
+                    });
         } catch (Throwable ignored) {
         }
     }
@@ -692,12 +756,68 @@ public class XposedHook implements IXposedHookLoadPackage {
         if (exerciseObj == null) return;
         try {
             Class<?> cls = exerciseObj.getClass();
+
+            // 0. Đồng bộ tên thiết bị khớp 100% với 18 bài chạy thật trên tài khoản ("Realme RMX3710")
+            try {
+                Field fDev = cls.getDeclaredField("deviceName");
+                fDev.setAccessible(true);
+                fDev.set(exerciseObj, SPOOFED_DEVICE_NAME);
+            } catch (Throwable ignored) {
+            }
+
+            long startTimeSec = 0L;
+            try {
+                Field fStart = cls.getDeclaredField("startTimeInSeconds");
+                fStart.setAccessible(true);
+                startTimeSec = fStart.getLong(exerciseObj);
+            } catch (Throwable ignored) {
+            }
+            long seed = Math.abs(startTimeSec > 0 ? startTimeSec : 1793600000L);
+
+            // 1. Chuẩn hoá maxSpeedInMetersPerSecond & maxPace (chặn lỗi vọt lên 10 - 140 m/s của vRace)
+            try {
+                Field fMaxSpd = cls.getDeclaredField("maxSpeedInMetersPerSecond");
+                Field fMaxPace = cls.getDeclaredField("maxPace");
+                Field fAvgPace = cls.getDeclaredField("averagePace");
+                fMaxSpd.setAccessible(true);
+                fMaxPace.setAccessible(true);
+                fAvgPace.setAccessible(true);
+                float curMax = fMaxSpd.getFloat(exerciseObj);
+                float avgSpd = fAvgPace.getFloat(exerciseObj);
+                if (curMax > 4.45f || curMax < 2.25f) {
+                    float jitter = ((seed % 97L) / 97.0f) * 0.68f;
+                    float baseAvg = (avgSpd > 0.8f && avgSpd < 3.8f) ? avgSpd : 1.72f;
+                    float realisticMax = Math.min(4.26f, Math.max(3.12f, baseAvg * 1.92f + 0.32f + jitter));
+                    fMaxSpd.setFloat(exerciseObj, realisticMax);
+                    fMaxPace.setFloat(exerciseObj, realisticMax);
+                }
+            } catch (Throwable ignored) {
+            }
+
+            // 2. Bảo đảm độ chênh Elapsed Time - Moving Time tự nhiên (2.1% - 4.3% + 9..25s) như các bài chạy thật
+            try {
+                Field fMov = cls.getDeclaredField("movingTime");
+                Field fElap = cls.getDeclaredField("elapsedTime");
+                fMov.setAccessible(true);
+                fElap.setAccessible(true);
+                int mov = fMov.getInt(exerciseObj);
+                int elap = fElap.getInt(exerciseObj);
+                if (mov > 120) {
+                    double pauseFrac = 0.021 + ((seed % 89L) / 89.0) * 0.022;
+                    int minNaturalPause = 9 + (int) (seed % 17L) + (int) Math.round(mov * pauseFrac);
+                    if ((elap - mov) < minNaturalPause) {
+                        fElap.setInt(exerciseObj, mov + minNaturalPause);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
             Field lapseField = cls.getDeclaredField("lapse");
             lapseField.setAccessible(true);
             String lapse = (String) lapseField.get(exerciseObj);
             if (lapse == null || lapse.isEmpty()) return;
 
-            // 1. Lấy toạ độ đầu tiên của chặng 1 (latitude / longitude đầu tiên trong coordinates) làm startingLatitude / startingLongitude chuẩn
+            // 3. Lấy toạ độ đầu tiên của chặng 1 (latitude / longitude đầu tiên trong coordinates) làm startingLatitude / startingLongitude chuẩn
             int latKeyIdx = lapse.indexOf("latitude");
             if (latKeyIdx >= 0) {
                 int lngKeyIdx = lapse.indexOf("longitude", latKeyIdx);
@@ -715,7 +835,7 @@ public class XposedHook implements IXposedHookLoadPackage {
                 }
             }
 
-            // 2. Cộng tổng số bước ("steps":N) của tất cả các chặng (laps) trong lapse để cột step luôn khớp 100%
+            // 4. Cộng tổng số bước ("steps":N) của tất cả các chặng (laps) trong lapse để cột step luôn khớp 100%
             int totalStepsFromLaps = 0;
             String stepToken = "\"steps\":";
             int searchFrom = 0;

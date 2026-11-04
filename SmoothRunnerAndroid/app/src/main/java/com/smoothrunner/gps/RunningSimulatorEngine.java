@@ -130,6 +130,8 @@ public class RunningSimulatorEngine {
     private double kalmanVelNorthM = 0.0;
     private double kalmanVelEastM = 0.0;
     private boolean kalmanInitialized = false;
+    private double crosswalkPauseRemainingSec = 0.0;
+    private double nextCrosswalkPauseDistMeters = 380.0;
     private double totalDistanceMeters = 0.0;
     private double maxSessionDistanceMeters = 4785.0;
     private double cooldownWindowMeters = 75.0;
@@ -303,6 +305,8 @@ public class RunningSimulatorEngine {
         this.kalmanVelNorthM = 0.0;
         this.kalmanVelEastM = 0.0;
         this.kalmanInitialized = false;
+        this.crosswalkPauseRemainingSec = 0.0;
+        this.nextCrosswalkPauseDistMeters = 260.0 + random.nextDouble() * 220.0;
 
         if (this.userLockedMaxDistance) {
             double jitterMeters = (random.nextDouble() - 0.5) * 260.0 + random.nextGaussian() * 14.5;
@@ -530,20 +534,29 @@ public class RunningSimulatorEngine {
         ouSpeedNoiseKmh = Math.max(-1.35, Math.min(1.35, ouSpeedNoiseKmh));
 
         double effectiveTargetKmh = Math.max(3.8, Math.min(13.5, (instantaneousTargetKmh + ouSpeedNoiseKmh) * cornerFactor));
+        boolean inCrosswalkPause = false;
+        if (crosswalkPauseRemainingSec > 0.0) {
+            crosswalkPauseRemainingSec = Math.max(0.0, crosswalkPauseRemainingSec - dtSeconds);
+            inCrosswalkPause = true;
+            // Nhịp đứng chờ xe / qua đường ngắn (3.2 - 5.4s) tại nút giao:
+            // Hạ tốc độ về 0.28 .. 0.62 km/h (0.08 .. 0.17 m/s < 1.0 m/s) để vRace tự động tạm ngưng cộng Moving Time
+            // trong vài giây (tạo độ chênh Elapsed - Moving và cụm điểm dừng ngã tư y hệt bài chạy thật mà không bật Auto-Pause)
+            effectiveTargetKmh = 0.28 + 0.34 * Math.abs(Math.sin(totalElapsedSeconds * 0.9 + wavePhase1));
+        }
 
         double speedError = effectiveTargetKmh - currentSpeedKmh;
-        double maxRateKmhPerSec = 0.85;
-        double desiredAccel = Math.max(-maxRateKmhPerSec, Math.min(maxRateKmhPerSec, speedError * 0.55));
+        double maxRateKmhPerSec = inCrosswalkPause ? 3.6 : 0.85;
+        double desiredAccel = Math.max(-maxRateKmhPerSec, Math.min(maxRateKmhPerSec, speedError * (inCrosswalkPause ? 1.45 : 0.55)));
 
-        double maxJerk = 0.95;
+        double maxJerk = inCrosswalkPause ? 4.2 : 0.95;
         double accelDelta = desiredAccel - currentAccelKmhPerSec;
         double maxDelta = maxJerk * dtSeconds;
         currentAccelKmhPerSec += Math.max(-maxDelta, Math.min(maxDelta, accelDelta)) + 0.18 * random.nextGaussian() * sqrtDt;
 
         currentSpeedKmh += currentAccelKmhPerSec * dtSeconds;
-        // Khóa cứng ngưỡng Predator League: luôn nằm trong 3.8 km/h (15:47/km) .. 12.6 km/h (4:45/km)
-        // để khi cộng thêm độ văng multipath (~8-10% POLY/D), bất kỳ Split 1km nào cũng tuyệt đối an toàn trong 4:00/km .. 18:00/km!
-        double minSafeKmh = (totalElapsedSeconds > 3.0) ? 3.8 : 0.0;
+        // Khóa cứng ngưỡng Predator League: khi đang chạy luôn nằm trong 3.8 km/h .. 12.6 km/h,
+        // khi dừng chờ qua đường ngắn (3-5s) cho phép hạ xuống 0.25 km/h để tạo Elapsed - Moving tự nhiên.
+        double minSafeKmh = inCrosswalkPause ? 0.25 : ((totalElapsedSeconds > 3.0) ? 3.8 : 0.0);
         if (currentSpeedKmh < minSafeKmh) {
             currentSpeedKmh = minSafeKmh;
             currentAccelKmhPerSec = 0.0;
@@ -698,7 +711,14 @@ public class RunningSimulatorEngine {
     }
 
     private void shiftMultipathAtWaypoint() {
-        // Không nhảy bậc thang tại nút giao! Mọi biến thiên đều đi qua bộ lọc 2D Kalman & Stochastic 3 tầng liên tục
+        // Không nhảy bậc thang tại nút giao! Mọi biến thiên đều đi qua bộ lọc 2D Kalman & Stochastic 3 tầng liên tục.
+        // Cứ sau mỗi 280m - 620m khi đi qua nút giao, kích hoạt 1 nhịp dừng chờ qua đường ngắn (3.2 - 5.4 giây)
+        // để tạo độ chênh Elapsed Time - Moving Time (~2.2% - 4.0%) và cụm điểm dừng ngã tư khớp 100% với 18 bài chạy thật.
+        if (!isInLeadInFromRoom && totalDistanceMeters >= nextCrosswalkPauseDistMeters
+                && (maxSessionDistanceMeters - totalDistanceMeters) > 120.0) {
+            crosswalkPauseRemainingSec = 3.2 + random.nextDouble() * 2.2;
+            nextCrosswalkPauseDistMeters = totalDistanceMeters + 280.0 + random.nextDouble() * 340.0;
+        }
     }
 
     private void applyRealisticGnssMultipathAndLatch(
